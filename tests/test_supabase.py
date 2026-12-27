@@ -276,6 +276,39 @@ def test_quiet_claims_are_marked_interrupted(clip, tmp_path):
     b.shutdown(), c.shutdown()
 
 
+def test_server_starts_while_supabase_is_unreachable(clip, tmp_path, monkeypatch):
+    """A paused project or a DNS failure at start-up must not kill the server:
+    it serves, says so in /api/health (still 200) and recovers once Supabase is back."""
+    import physics_witness.store as store_mod
+    monkeypatch.setattr(store_mod, "RECOVER_RETRY_FIRST_S", 0.05)
+    fake = FakeSupabase()
+    a = store(fake, tmp_path / "a")
+    rid = a.create(clip, STORY, wait=True)
+    a.shutdown()
+    meta = fake.claim(rid)["meta"]
+    fake.claim(rid)["report"] = None
+    fake.claim(rid)["meta"] = {**meta, "status": "running", "updated": time.time() - STALE_S - 5}
+
+    down = {"yes": True}
+
+    def flaky(request):
+        if down["yes"]:
+            raise httpx.ConnectError("[Errno -2] Name or service not known", request=request)
+        return fake(request)
+
+    b = RunStore(tmp_path / "b", Settings(offline=True, cache_dir=tmp_path / "cache"),
+                 backend=SupabaseBackend(URL, "service-key", transport=httpx.MockTransport(flaky)))
+    assert b.store_error and "Name or service not known" in b.store_error
+    with TestClient(create_app(store=b)) as http:
+        health = http.get("/api/health")
+        assert health.status_code == 200 and health.json()["store_ok"] is False
+        down["yes"] = False
+        assert wait_for(lambda: http.get("/api/health").json()["store_ok"] is True)
+        # The start-up check ran on the retry: the stale claim is marked interrupted.
+        assert "Interrupted" in b.meta(rid)["error"]
+    b.shutdown()
+
+
 # --- shared model cache -------------------------------------------------------------------------------
 
 def test_model_replies_are_shared_between_containers(tmp_path):

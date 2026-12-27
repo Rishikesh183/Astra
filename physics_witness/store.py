@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import sys
 import threading
 import time
 import traceback
@@ -29,6 +30,10 @@ VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 # A shared store may hold claims another server instance is running. Only a
 # claim that has not reported progress for this long is treated as dead.
 STALE_S = 600
+# If the shared store cannot be reached at start-up, retry the start-up check
+# in the background after 5 s, 10 s, 20 s ... up to this many seconds apart.
+RECOVER_RETRY_FIRST_S = 5.0
+RECOVER_RETRY_MAX_S = 300
 
 
 class RunStore:
@@ -46,7 +51,16 @@ class RunStore:
         from .pipeline import rejudge
         self._rejudger = rejudge
         self._cancel: dict[str, threading.Event] = {}
-        self._recover_interrupted()
+        self._stopping = threading.Event()
+        # None once the start-up check reached the store, else why it could not.
+        self.store_error: str | None = None
+        try:
+            self._recover_interrupted()
+        except Exception as exc:
+            # A store that is down (e.g. a paused Supabase project, or a DNS failure)
+            # must not stop the server from starting: serve, and retry in the background.
+            self._note_store_error(exc)
+            threading.Thread(target=self._retry_recovery, name="pw-recover", daemon=True).start()
 
     @property
     def shared(self) -> bool:
@@ -59,6 +73,24 @@ class RunStore:
         store, only claims that have gone quiet (no progress for STALE_S) are."""
         for meta in self.backend.list_metas():
             self._expire(meta, startup=True)
+
+    def _note_store_error(self, exc: Exception) -> None:
+        self.store_error = f"{type(exc).__name__}: {exc}"
+        print(f"physics-witness: cannot reach the {self.backend.kind} store at start-up ({self.store_error}); "
+              "serving anyway and retrying in the background", file=sys.stderr, flush=True)
+
+    def _retry_recovery(self) -> None:
+        delay = RECOVER_RETRY_FIRST_S
+        while not self._stopping.wait(delay):
+            try:
+                self._recover_interrupted()
+            except Exception as exc:
+                self.store_error = f"{type(exc).__name__}: {exc}"
+                delay = min(delay * 2, RECOVER_RETRY_MAX_S)
+                continue
+            self.store_error = None
+            print(f"physics-witness: the {self.backend.kind} store is reachable again", file=sys.stderr, flush=True)
+            return
 
     def _expire(self, meta: dict[str, Any], startup: bool = False) -> dict[str, Any]:
         run_id = meta.get("id")
@@ -356,6 +388,7 @@ class RunStore:
         self._cancel.pop(run_id, None)
 
     def shutdown(self) -> None:
+        self._stopping.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
 
 

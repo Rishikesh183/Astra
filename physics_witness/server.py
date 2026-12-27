@@ -80,9 +80,13 @@ def create_app(data_dir: Path = Path("data/claims"), settings: Settings | None =
 
     @app.get("/api/health")
     def health():
+        # Always 200 while the process serves, so a platform health check (e.g. Render's)
+        # does not restart the server over a store outage; store_ok reports that instead.
+        # It reflects the start-up check and its background retries, not a live probe.
         s = store.settings
         return {"ok": True, "nebius": bool(s.nebius_api_key) and not s.offline,
-                "tavily": bool(s.tavily_api_key or s.tavily_fallback_key) and not s.offline, "store": store.backend.kind}
+                "tavily": bool(s.tavily_api_key or s.tavily_fallback_key) and not s.offline, "store": store.backend.kind,
+                "store_ok": store.store_error is None}
 
     @app.get("/api/claims")
     def list_claims():
